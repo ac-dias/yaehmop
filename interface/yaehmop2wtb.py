@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """YAeHMOP H and S -> WanTiBEXOS tight-binding file and basis file (lean version).
 
-    python3 yaehmop2wtb.py RUN.bind [-o OUTDIR] [--efermi EV] [--rmatrix [--params PARMS [PARMS_DOWN]]]
+    python3 yaehmop2wtb.py RUN.bind [-o OUTDIR] [--efermi EV] [--rmatrix] [--params PARMS [PARMS_DOWN]]
+                           [--formfactor --mesh NGX NGY NGZ [--ff-ecut 100] [--ff-spacing 0.1] [--yes]]
+
+YAeHMOP: the fork https://github.com/ac-dias/yaehmop (branch master: --soc, two parameter
+tables for spin-polarized runs, the H and S dumps).
 
 Reads only the results of a YAeHMOP run made with 'Dump Hamil', 'Dump Overlap'
 and a full Gamma-centred 'K points' mesh (outputs next to RUN.bind) and writes
@@ -12,6 +16,9 @@ and a full Gamma-centred 'K points' mesh (outputs next to RUN.bind) and writes
   huckel-<TYPE>_r.dat  with --rmatrix: the position matrix <m,0|r|n,R> of the
                        Slater basis (Angstrom), in the layout of siesta2wtb.py
                        --rmatrix (Wannier90 seedname_r.dat; BSE_CENTER_FILE)
+  huckel-<TYPE>_ff.bin with --formfactor: the form factors <m,0|exp(iQ.r)|n,R>
+                       of the Slater basis (BSE_FF_FILE), for the vectors Q of
+                       the BSE mesh --mesh and the G up to --ff-ecut eV
 
 TYPE is NP (spinless), SOC (bind --soc, 2n x 2n spinors) or SP (RUN_up.bind.*
 and RUN_down.bind.*), detected from the files. yaehmop2wtb-full.py does the
@@ -40,11 +47,21 @@ down file, since the two channels have their own orbitals, and the same for
 SOC on two tables with different zetas, where it is required; not with charge
 iteration, where the .out has the final exponents). ~10-40 s for a small cell.
 
+--formfactor: F_mn(R; Q) = <phi_m,0| exp(iQ.r) |phi_n,R> of the same Slater
+orbitals (and from the same exponents: .out or --params), as siesta2wtb.py
+--formfactor (format and Q sets in the comment above FF_MAGIC): sums over a
+real-space grid of spacing --ff-spacing, with each atom's orbitals cut where
+|R(r)| r < 1e-7. F(R; 0) is the overlap, compared with YAeHMOP's S(R); the
+grid has to resolve the compact components of d and f shells (lower
+--ff-spacing if that difference is large).
+
 Needs numpy.
 """
 import argparse, itertools, re, sys
 from math import factorial
 from pathlib import Path
+import struct
+import os
 import numpy as np
 
 BOHR = 1 / 1.889644746             # Angstrom: the AUI of YAeHMOP's overlaps (R_overlap_mat.c),
@@ -368,6 +385,8 @@ def _quadrature(A, B, Ra, Rb, h, n, nphi=12):
         rho = np.sqrt(np.clip(x * x - z * z, 0, None))
         P.append((A + z[:, None, None] * ez + rho[:, None, None] * circle).reshape(-1, 3))
         W.append(np.repeat(wx * x * rb * wb / d * 2 * np.pi / nphi, nphi))
+    if not P:                               # the spheres barely touch: no common region
+        return np.zeros((0, 3)), np.zeros(0)
     return np.concatenate(P), np.concatenate(W)
 
 
@@ -405,15 +424,7 @@ def rmatrix_file(path, real, cell, cells, no, kind, source, channel_shells, orig
     Returns the largest |S(quadrature) - S(YAeHMOP)|."""
     Rs = [tuple(int(x) for x in R) for R, _, _ in cells]
     Xs, dS = [], 0.0
-    for c, shells in enumerate(channel_shells):
-        sites = []
-        for ia, (sym, _) in enumerate(real):
-            sh = shells.get(f"{sym.upper()}({ia + 1})", shells.get(sym.upper()))
-            if sh is None:
-                raise SystemExit(f"element {sym} not in {origin}")
-            sites.append(Atom(sh))
-        if sum(len(s.orbs) for s in sites) != no:
-            raise SystemExit(f"the orbitals of {origin} differ from the ones of the run")
+    for c, sites in enumerate(channel_sites(real, channel_shells, no, origin)):
         blk = slice(c * no, (c + 1) * no)
         Sref = [np.real(S[blk, blk]) for _, _, S in cells]
         X, Sq = position_matrix(real, sites, cell, Rs, Sref)
@@ -441,8 +452,386 @@ def channel_shells(kind, outs, params):
     return [o["shells"] for o in outs], "the .out (4 decimals)"
 
 
+# ------------------------------------------------------------------ form factors
+# --formfactor: form factors of the Slater basis, copied verbatim from the
+# confined-orbital part of wtb_formfactor.py (as in siesta2wtb.py; if the
+# algorithm changes there, change it here too)
+#
+#   F_mn(R; Q) = <m,0| exp(iQ.r) |n,R> = int phi_m(r)^* exp(iQ.r) phi_n(r - R) d^3r,
+#
+# r measured from the origin of the lattice (the frame of basis_set-*), so that
+# the Bloch states have the exact pair densities
+# <c k|exp(iQ.r)|c' k'> = sum_mn c_m(k)^* c'_n(k') sum_R exp(ik'.R) F_mn(R; Q),
+# Q = k - k' + G (F_mn(R; 0) is the overlap S_mn(R)). Two sets of Q: the direct
+# term, every vector of the BSE mesh (--mesh) as its shortest images q - G (as
+# bse_q_images of WanTiBEXOS), and the exchange term, the G != 0 with
+# hbar^2 G^2/2m <= --ff-ecut. Sums over a real-space grid aligned with the
+# lattice vectors (--ff-spacing), over the intersection of the boxes of the two
+# atoms; the Slater functions are cut where |R(r)| r < 1e-7 (Atom.rc).
+#
+# File <name>-<TYPE>_ff.bin, little-endian stream (Fortran access='stream'):
+#   character(8) 'WTBFF001'; integer(4) norb, nR, nQ, ndir, nexc, mesh(3);
+#   real(8) ecut (eV); real(8) lat(3,3) (lat(:,i) = a_i, A); real(8)
+#   tau(3,norb) orbital centres (A); integer(4) R(3,nR) (units of a_i); real(8)
+#   Qc(3,nQ) (units of b_i: the ndir direct ones, then the nexc exchange ones);
+#   complex(4) F(norb,norb,nR,nQ), F(m,n,iR,iQ) = <m,0|exp(iQ.r)|n,R>
+
+FF_MAGIC = b"WTBFF001"
+FF_LIMIT = 1.0e9                  # bytes: above it ask before writing
+HB2M2 = 3.80998212                # hbar^2/2m_e, eV A^2
+TOL_IMG = 1.0e-4                  # bse_q_images
+
+
+def recip(lat):
+    """rows b_i with a_i.b_j = 2 pi delta_ij"""
+    return 2.0 * np.pi * np.linalg.inv(np.asarray(lat, dtype=float)).T
+
+
+def direct_q(lat, mesh):
+    """crystal coordinates of the shortest images q - G of every vector q of
+    the mesh, all images of equal length (the choice of bse_q_images)"""
+    B = recip(lat)
+    mesh = np.asarray(mesh, dtype=int)
+    cand = np.array([(i, j, k) for i in (-1, 0, 1) for j in (-1, 0, 1) for k in (-1, 0, 1)], float)
+    out = []
+    for idx in np.ndindex(*mesh):
+        d = np.array(idx, float) / mesh
+        g = np.rint(d) + cand
+        qc = d[None, :] - g
+        ql = np.linalg.norm(qc @ B, axis=1)
+        out.extend(qc[ql <= ql.min() * (1.0 + TOL_IMG) + 1.0e-6])
+    return np.array(out)
+
+
+def exchange_g(lat, ecut):
+    """crystal coordinates (integers) of the G != 0 with hbar^2 G^2/2m <= ecut,
+    by length"""
+    if ecut <= 0:
+        return np.zeros((0, 3))
+    B = recip(lat)
+    gmax = np.sqrt(ecut / HB2M2)
+    n = [int(np.ceil(gmax / np.linalg.norm(b))) + 1 for b in B]
+    h = np.array(np.meshgrid(*[np.arange(-m, m + 1) for m in n], indexing="ij")).reshape(3, -1).T
+    g2 = np.sum((h @ B) ** 2, axis=1)
+    keep = (g2 > 1e-12) & (HB2M2 * g2 <= ecut * (1 + 1e-12))
+    h, g2 = h[keep], g2[keep]
+    return h[np.lexsort((h[:, 2], h[:, 1], h[:, 0], np.round(g2, 9)))].astype(float)
+
+
+def lattice_vectors(lat, tau, radius, periodic=(True, True, True)):
+    """R (units of a_i) for which some pair of orbitals m (cell 0), n (cell R)
+    is closer than radius_m + radius_n, by length"""
+    lat = np.asarray(lat, float)
+    tau = np.asarray(tau, float)
+    radius = np.asarray(radius, float)
+    reach = 2.0 * radius.max() + (np.linalg.norm(np.ptp(tau, axis=0)) if len(tau) > 1 else 0.0)
+    # a box of lattice vectors large enough for that reach
+    recl = np.linalg.norm(recip(lat), axis=1) / (2.0 * np.pi)       # 1/(plane spacing)
+    nmax = [int(np.ceil(reach * recl[i])) + 1 if periodic[i] else 0 for i in range(3)]
+    R = np.array(np.meshgrid(*[np.arange(-m, m + 1) for m in nmax], indexing="ij")).reshape(3, -1).T
+    # per species-free test: the shortest orbital distance for each R
+    d = (R @ lat)[:, None, None, :] + tau[None, None, :, :] - tau[None, :, None, :]
+    ok = (np.linalg.norm(d, axis=-1) < radius[None, :, None] + radius[None, None, :]).any(axis=(1, 2))
+    R = R[ok]
+    return R[np.lexsort((R[:, 2], R[:, 1], R[:, 0], np.abs(R).sum(axis=1)))]
+
+
+def ff_file_size(norb, nR, nQ):
+    header = 8 + 8 * 4 + 8 + 9 * 8 + 3 * 8 * norb + 3 * 4 * nR + 3 * 8 * nQ
+    return header + 8 * norb * norb * nR * nQ
+
+
+def confirm_size(path, norb, nR, nQ, yes, ndir=None, nexc=None, hint=""):
+    """print the size the form-factor file will have; above FF_LIMIT ask (or stop)"""
+    size = ff_file_size(norb, nR, nQ)
+    parts = "" if ndir is None else " ({} direct, {} exchange)".format(ndir, nexc)
+    print("form factors: {} will take {:.3f} GB: {} orbitals, {} lattice vectors, {} Q vectors{}".format(
+        path, size / 1e9, norb, nR, nQ, parts), flush=True)
+    if size <= FF_LIMIT or yes:
+        return True
+    msg = "{} would take {:.2f} GB, more than 1 GB".format(path, size / 1e9)
+    if sys.stdin is not None and sys.stdin.isatty():
+        ans = input(msg + ". Write it? [y/N] ")
+        if ans.strip().lower() in ("y", "yes"):
+            return True
+        raise SystemExit("stopped before computing the form factors")
+    raise SystemExit(msg + "; run again with --yes to write it anyway (or reduce --mesh or --ff-ecut"
+                     + hint + ")")
+
+
+class FFWriter:
+    """the form-factor file: header, then F on a memory map filled pair by pair"""
+
+    def __init__(self, path, lat, tau, R, Qc, ndir, mesh, ecut):
+        norb, nR, nQ = len(tau), len(R), len(Qc)
+        self.shape = (nQ, nR, norb, norb)            # C order: m fastest = F(m,n,iR,iQ)
+        with open(path, "wb") as f:
+            f.write(FF_MAGIC)
+            np.array([norb, nR, nQ, ndir, nQ - ndir, *mesh], dtype="<i4").tofile(f)
+            np.array([ecut], dtype="<f8").tofile(f)
+            np.asarray(lat, dtype="<f8").tofile(f)
+            np.asarray(tau, dtype="<f8").tofile(f)
+            np.asarray(R, dtype="<i4").tofile(f)
+            np.asarray(Qc, dtype="<f8").tofile(f)
+            self.offset = f.tell()
+            f.truncate(self.offset + 8 * int(np.prod(self.shape)))
+        self.F = np.memmap(path, dtype="<c8", mode="r+", offset=self.offset, shape=self.shape)
+
+    def close(self):
+        self.F.flush()
+        del self.F
+
+
+def read_ff(path):
+    """the arrays of a form-factor file; F as a read-only memory map (nQ, nR, n, m)"""
+    with open(path, "rb") as f:
+        if f.read(8) != FF_MAGIC:
+            raise ValueError("{} is not a WanTiBEXOS form-factor file".format(path))
+        norb, nR, nQ, ndir, nexc, m1, m2, m3 = np.fromfile(f, dtype="<i4", count=8)
+        ecut = float(np.fromfile(f, dtype="<f8", count=1)[0])
+        lat = np.fromfile(f, dtype="<f8", count=9).reshape(3, 3)
+        tau = np.fromfile(f, dtype="<f8", count=3 * norb).reshape(norb, 3)
+        R = np.fromfile(f, dtype="<i4", count=3 * nR).reshape(nR, 3)
+        Qc = np.fromfile(f, dtype="<f8", count=3 * nQ).reshape(nQ, 3)
+        off = f.tell()
+    F = np.memmap(path, dtype="<c8", mode="r", offset=off, shape=(nQ, nR, norb, norb))
+    return {"lat": lat, "tau": tau, "R": R, "Qc": Qc, "ndir": int(ndir), "nexc": int(nexc),
+            "mesh": (int(m1), int(m2), int(m3)), "ecut": ecut, "F": F}
+
+
+class Grid:
+    """real-space grid of M_i points along each lattice vector a_i"""
+
+    def __init__(self, lat, M):
+        self.lat = np.asarray(lat, float)
+        self.M = np.asarray(M, dtype=int)
+        self.dV = abs(np.linalg.det(self.lat)) / float(np.prod(self.M))
+
+    @classmethod
+    def with_spacing(cls, lat, spacing, minimum=(1, 1, 1)):
+        lat = np.asarray(lat, float)
+        M = [max(int(np.ceil(np.linalg.norm(a) / spacing)), m) for a, m in zip(lat, minimum)]
+        return cls(lat, M)
+
+    def box(self, centre, radius):
+        """the index box (lo, shape) of grid points of the sphere around centre"""
+        B = recip(self.lat) / (2.0 * np.pi)                   # frac = r @ B.T
+        fc = np.asarray(centre, float) @ B.T
+        half = radius * np.linalg.norm(B, axis=1)             # half-width in fractions of a_i
+        lo = np.floor((fc - half) * self.M).astype(int)
+        hi = np.ceil((fc + half) * self.M).astype(int) + 1
+        return lo, hi - lo
+
+    def points(self, lo, shape):
+        """Cartesian points of the box, shape (L1, L2, L3, 3)"""
+        f = [(lo[i] + np.arange(shape[i])) / self.M[i] for i in range(3)]
+        F = np.stack(np.meshgrid(*f, indexing="ij"), axis=-1)
+        return F @ self.lat
+
+
+class Transform:
+    """sum_x rho(x) exp(2 pi i Qc.x) dV on the grid, for one set of Q, by one-
+    dimensional sums in x3, x2 and x1 (x = n/M, crystal coordinates)"""
+
+    def __init__(self, grid, Qc):
+        self.g = grid
+        self.Qc = np.asarray(Qc, float)
+        self.u3, self.i3 = np.unique(np.round(self.Qc[:, 2], 12), return_inverse=True)
+        self.u2, self.i2 = np.unique(np.round(self.Qc[:, 1], 12), return_inverse=True)
+
+    def __call__(self, rho, lo):
+        """rho (P, L1, L2, L3) on the box at grid index lo -> (P, nQ)"""
+        if len(self.Qc) == 0:
+            return np.zeros((rho.shape[0], 0), complex)
+        M = self.g.M
+        L = rho.shape[1:]
+        x = [(lo[i] + np.arange(L[i])) / M[i] for i in range(3)]
+        E3 = np.exp(2j * np.pi * np.outer(x[2], self.u3))
+        T = np.tensordot(rho, E3, axes=([3], [0]))                       # (P, L1, L2, n3)
+        E2 = np.exp(2j * np.pi * np.outer(x[1], self.u2))
+        V = np.einsum("pabc,bd->padc", T, E2, optimize=True)             # (P, L1, n2, n3)
+        E1 = np.exp(2j * np.pi * np.outer(x[0], self.Qc[:, 0]))          # (L1, nQ)
+        return np.einsum("paq,aq->pq", V[:, :, self.i2, self.i3], E1, optimize=True) * self.g.dV
+
+
+class Group:
+    """the orbitals of one atom: centre, radius (the largest cutoff) and their
+    values (n, L1, L2, L3) on the grid box at index lo, zero outside it"""
+
+    def __init__(self, index, centre, radius, lo, values):
+        self.index = list(index)
+        self.centre = np.asarray(centre, float)
+        self.radius = float(radius)
+        self.lo = np.asarray(lo, dtype=int)
+        self.values = values
+
+
+def compute(writer, grid, groups, R, Qsets, offsets=(0,)):
+    """F for every pair of atoms (m in A at cell 0, n in B at cell R) into the
+    writer's map, integrated over the intersection of their boxes; Qsets:
+    [(Qc block, first column)] covering the file's Q list; offsets: the same F
+    is written at orbital indices + each offset (the spin blocks of a
+    spin-diagonal basis)"""
+    lat = grid.lat
+    trans = [(Transform(grid, q), c0) for q, c0 in Qsets]
+    Rc = np.asarray(R) @ lat
+    npair = 0
+    for iR, (Ri, rc) in enumerate(zip(R, Rc)):
+        shift = np.asarray(Ri) * grid.M
+        for A in groups:
+            for Bg in groups:
+                if np.linalg.norm(Bg.centre + rc - A.centre) >= A.radius + Bg.radius:
+                    continue
+                loB = Bg.lo + shift
+                lo = np.maximum(A.lo, loB)
+                hi = np.minimum(A.lo + np.array(A.values.shape[1:]), loB + np.array(Bg.values.shape[1:]))
+                if np.any(hi <= lo):
+                    continue
+                sa = tuple(slice(lo[i] - A.lo[i], hi[i] - A.lo[i]) for i in range(3))
+                sb = tuple(slice(lo[i] - loB[i], hi[i] - loB[i]) for i in range(3))
+                wA, wB = A.values[(slice(None),) + sa], Bg.values[(slice(None),) + sb]
+                for ia, m in enumerate(A.index):
+                    rho = np.conj(wA[ia])[None] * wB                                  # (nB, box)
+                    for tr, c0 in trans:
+                        f = tr(rho, lo).T.astype(np.complex64)                        # (nq, nB)
+                        for off in offsets:
+                            writer.F[c0:c0 + f.shape[0], iR, [j + off for j in Bg.index], m + off] = f
+                npair += 1
+    return npair
+
+
+def channel_sites(real, shells_list, no, origin):
+    """the Atom (Slater orbitals) of each site, per channel of channel_shells"""
+    out = []
+    for shells in shells_list:
+        sites = []
+        for ia, (sym, _) in enumerate(real):
+            sh = shells.get(f"{sym.upper()}({ia + 1})", shells.get(sym.upper()))
+            if sh is None:
+                raise SystemExit(f"element {sym} not in {origin}")
+            sites.append(Atom(sh))
+        if sum(len(s.orbs) for s in sites) != no:
+            raise SystemExit(f"the orbitals of {origin} differ from the ones of the run")
+        out.append(sites)
+    return out
+
+
+def formfactor_file(path, real, cell, dim, cells, no, kind, chan_sites, mesh, ecut, spacing, yes):
+    """Writes <name>-<TYPE>_ff.bin (see the comment above FF_MAGIC). chan_sites:
+    one list of Atom (NP, SOC: both spins) or two, up and down (SP, or SOC on two
+    tables with different zetas), each channel on its own spin block. Returns
+    the grid and the largest |F(R; 0) - S(YAeHMOP)| over the R of both."""
+    nspin = 1 if kind == "NP" else 2
+    first = np.cumsum([0] + [len(a.orbs) for a in chan_sites[0]])
+    tau = np.array([p for ia, (_, p) in enumerate(real) for _ in range(first[ia + 1] - first[ia])])
+    rad = np.array([max(s[ia].rc for s in chan_sites)
+                    for ia in range(len(real)) for _ in range(first[ia + 1] - first[ia])])
+    R = lattice_vectors(cell, tau, rad, periodic=[d < dim for d in range(3)])
+    Qd, Qe = direct_q(cell, mesh), exchange_g(cell, ecut)
+    confirm_size(path, nspin * no, len(R), len(Qd) + len(Qe), yes, len(Qd), len(Qe))
+    grid = Grid.with_spacing(cell, spacing)
+    writer = FFWriter(path, cell, np.vstack([tau] * nspin), R, np.vstack([Qd, Qe]), len(Qd), mesh, ecut)
+    for c, sites in enumerate(chan_sites):
+        groups = []
+        for ia, ((_, A), site) in enumerate(zip(real, sites)):
+            lo, shape = grid.box(A, site.rc)
+            pts = grid.points(lo, shape).reshape(-1, 3) - A
+            vals = site.values(pts).astype(np.float32).reshape((len(site.orbs),) + tuple(shape))
+            groups.append(Group(range(first[ia], first[ia + 1]), A, site.rc, lo, vals))
+        offsets = [c * no] if len(chan_sites) == 2 else [s * no for s in range(nspin)]
+        compute(writer, grid, groups, R, [(Qd, 0), (Qe, len(Qd))], offsets=offsets)
+    writer.close()
+    # F(R; Q = 0) is the overlap: against YAeHMOP's S(R) on the R of both
+    ff = read_ff(path)
+    iq0 = int(np.argmin(np.abs(Qd).sum(axis=1)))
+    Sy = {tuple(int(x) for x in Rv): S for Rv, _, S in cells}
+    dS = 0.0
+    for iR, Rv in enumerate(R):
+        S = Sy.get(tuple(int(x) for x in Rv))
+        if S is not None:
+            dS = max(dS, float(np.abs(np.asarray(ff["F"][iq0, iR]).T - np.real(S)).max()))
+    return grid, dS
+
+
 # ------------------------------------------------------------------ output
+# ------------------------------------------------------------------ tight-binding file: text or binary (--format)
+# The binary layout WTBTB001 of wtb_tbfile.py (BinaryWriter copied verbatim from it, as in siesta2wtb.py; if the
+# layout changes there, change it here too): the same H(R), S(R) as the text file, in single precision and only the
+# non-zero elements; wtb.x reads it with PARAMS_FORMAT= "binary" (the text file with PARAMS_FORMAT= "text").
+TB_MAGIC = b'WTBTB001'
+TB_VERSION = 1
+
+
+def _systype(text):
+    return text.strip()[:4].ljust(4).encode('ascii')
+
+
+class BinaryWriter(object):
+    """f = BinaryWriter(fname, systype, scissor, fermi, lattice, rvec, nbasis); f.add(i, j, reH, imH, S) per lattice
+    vector in the order of rvec (1-based index arrays and the values of the stored elements); f.close()"""
+
+    def __init__(self, fname, systype, scissor, fermi, lattice, rvec, nbasis):
+        rvec = np.asarray(rvec, dtype=np.float64).reshape(-1, 3)
+        self.nvec, self.nbasis, self.added, self.stored = len(rvec), int(nbasis), 0, 0
+        self.f = open(fname, 'wb')
+        self.f.write(TB_MAGIC + struct.pack('<iiiff', TB_VERSION, self.nbasis, self.nvec, scissor, fermi) + _systype(systype))
+        self.f.write(np.asarray(lattice, dtype='<f4').reshape(3, 3).tobytes())
+        self.f.write(np.ascontiguousarray(rvec.T, dtype='<f4').tobytes())
+
+    def add(self, i, j, reH, imH, S):
+        n = len(i)
+        self.f.write(struct.pack('<q', n))
+        self.f.write(np.asarray(i, dtype='<i4').tobytes())
+        self.f.write(np.asarray(j, dtype='<i4').tobytes())
+        for a in (reH, imH, S):
+            self.f.write(np.asarray(a, dtype='<f4').tobytes())
+        self.added += 1
+        self.stored += n
+
+    def add_block(self, reH, imH, S):
+        """one lattice vector as dense (N, N) arrays [row, column]: the elements where any of the three is non-zero"""
+        reH, imH, S = (np.asarray(a, dtype=np.float32) for a in (reH, imH, S))
+        col, row = np.nonzero(((reH != 0) | (imH != 0) | (S != 0)).T)         # sorted by column, then row
+        self.add(row + 1, col + 1, reH[row, col], imH[row, col], S[row, col])
+
+    def close(self):
+        self.f.close()
+        if self.added != self.nvec:
+            raise RuntimeError('%d lattice vectors written, the header says %d' % (self.added, self.nvec))
+
+
+def write_tb_binary(path, kind, lat, images, scissor=0.0, fermi=0.0):
+    """the binary tight-binding file from images [(Cartesian translation (A), H (N, N) [row, column] eV, S (N, N))];
+    returns a short description for the log"""
+    images = list(images)
+    nb = np.asarray(images[0][1]).shape[0]
+    w = BinaryWriter(str(path), kind, float(scissor), float(fermi), lat, [t for t, _, _ in images], nb)
+    for _, H, S in images:
+        H = np.asarray(H)
+        w.add_block(H.real, H.imag if np.iscomplexobj(H) else np.zeros_like(H, dtype=float), np.real(S))
+    w.close()
+    return "binary, {} of {} elements stored, {:.1f} MB".format(w.stored, len(images) * nb * nb,
+                                                                 os.path.getsize(str(path)) / 1e6)
+
+
+def tb_name(path, fmt):
+    """the name of the tight-binding file: the text name, or the same with .bin for the binary layout"""
+    if fmt != "binary":
+        return path
+    p = str(path)
+    stem = p[:p.rfind(".")] if "." in os.path.basename(p) else p
+    return type(path)(stem + ".bin") if not isinstance(path, str) else stem + ".bin"
+
+
+FORMAT_HELP = ("layout of the tight-binding file: text (PARAMS_FORMAT= \"text\" in wtb.x) or binary WTBTB001, the same "
+               "name with .bin (sparse, single precision; PARAMS_FORMAT= \"binary\"; the layout of siesta2wtb.py and "
+               "wtb_tbfile.py) [text]")
+
+
 def write_tb(path, kind, cell, nb, cells):
+    """the layout of siesta2wtb.py --format text: the row index i runs fastest, as
+    hamiltonian_nort_input_read of wtb.x reads it (it skips the i j columns; the other
+    order hands it H(R)^T, which for SOC is H(k)^* instead of H(k))"""
     with open(path, "w") as f:
         f.write(f"{kind}\n0.000000\n0.000000\n")
         for v in cell:
@@ -450,21 +839,21 @@ def write_tb(path, kind, cell, nb, cells):
         f.write(f"{nb}\n{len(cells)}\n#rcell x   rcell y   rcell z   i   j   ReH   ImH   S\n")
         for R, H, S in cells:
             r = R @ cell
-            for i in range(nb):
-                for j in range(nb):
+            for j in range(nb):
+                for i in range(nb):
                     f.write(f"{r[0]:.8f}   {r[1]:.8f}   {r[2]:.8f}   {i + 1}   {j + 1}   "
                             f"{H[i, j].real:.10f}   {H[i, j].imag:.10f}   {S[i, j]:.10f}\n")
 
 
 def write_basis(path, labels, spins):
     with open(path, "w") as f:
-        f.write("#bindex aspecie ax ay az l m spin\n")
+        f.write("#bindex aspecie ax ay az l m spin orbital\n")
         b = 0
         for spin in spins:
             for sym, p, orb in labels:
                 b += 1
                 l, m = ORBITAL_LM[orb]
-                f.write(f"{b}   {sym}   {p[0]:.8f}   {p[1]:.8f}   {p[2]:.8f}   {l}   {m}   {spin}\n")
+                f.write(f"{b}   {sym}   {p[0]:.8f}   {p[1]:.8f}   {p[2]:.8f}   {l}   {m}   {spin}   {orb}\n")
 
 
 def write_rmatrix(path, Rs, Xs, source):
@@ -501,7 +890,20 @@ def main():
     ap.add_argument("--params", nargs="+", default=None, metavar="PARMS",
                     help="--rmatrix: the YAeHMOP parameter file of the run (SP: the up and the down "
                          "file), for the exponents in full precision [the .out]")
+    ap.add_argument("--formfactor", action="store_true",
+                    help="also write <name>-<TYPE>_ff.bin, the form factors <m,0|exp(iQ.r)|n,R> (BSE_FF_FILE)")
+    ap.add_argument("--mesh", type=int, nargs=3, default=None, metavar=("NGX", "NGY", "NGZ"),
+                    help="--formfactor: the k-point mesh of the BSE (required)")
+    ap.add_argument("--ff-ecut", type=float, default=100.0,
+                    help="--formfactor: exchange term up to hbar^2 G^2/2m <= this, eV [100]")
+    ap.add_argument("--ff-spacing", type=float, default=0.1,
+                    help="--formfactor: real-space grid spacing, A [0.1]")
+    ap.add_argument("--yes", action="store_true",
+                    help="--formfactor: write the file even when it exceeds 1 GB")
+    ap.add_argument("--format", choices=("text", "binary"), default="text", help=FORMAT_HELP)
     a = ap.parse_args()
+    if a.formfactor and a.mesh is None:
+        ap.error("--formfactor needs --mesh NGX NGY NGZ, the k-point mesh of the BSE")
 
     run, outdir = Path(a.run), Path(a.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -567,17 +969,29 @@ def main():
                  for R in sorted(set(up) | set(dn), key=lambda R: (sum(map(abs, R)), R))]
     else:
         cells = blocks[""]
-    tb = outdir / f"{a.name}-{kind}.dat"
-    write_tb(tb, kind, cell, nb, cells)
+    tb = tb_name(outdir / f"{a.name}-{kind}.dat", a.format)
+    if a.format == "binary":
+        _layout = write_tb_binary(tb, kind, cell, [(np.asarray(R) @ cell, H, S) for R, H, S in cells])
+    else:
+        write_tb(tb, kind, cell, nb, cells)
+        _layout = "text"
     write_basis(outdir / f"basis_set-{kind}", labels, (0,) if kind == "NP" else (1, -1))
-    print(f"written: {tb}, {outdir / f'basis_set-{kind}'}")
+    print(f"written: {tb} ({_layout}), {outdir / f'basis_set-{kind}'}")
 
+    if a.rmatrix or a.formfactor:
+        shells, origin = channel_shells(kind, list(outs.values()), a.params)
     if a.rmatrix:
         rfile = outdir / f"{a.name}-{kind}_r.dat"
-        shells, origin = channel_shells(kind, list(outs.values()), a.params)
         dS = rmatrix_file(rfile, real, cell, cells, no, kind, run.name, shells, origin)
         print(f"written: {rfile} (BSE_CENTER_FILE); exponents from {origin}; "
               f"max |S(quadrature) - S(YAeHMOP)| = {dS:.1e}")
+    if a.formfactor:
+        ffile = outdir / f"{a.name}-{kind}_ff.bin"
+        grid, dS = formfactor_file(ffile, real, cell, dim, cells, no, kind,
+                                   channel_sites(real, shells, no, origin),
+                                   a.mesh, a.ff_ecut, a.ff_spacing, a.yes)
+        print(f"written: {ffile} (BSE_FF_FILE; grid {grid.M[0]}x{grid.M[1]}x{grid.M[2]} per cell); "
+              f"exponents from {origin}; max |F(R;0) - S(YAeHMOP)| = {dS:.1e}")
 
 
 if __name__ == "__main__":

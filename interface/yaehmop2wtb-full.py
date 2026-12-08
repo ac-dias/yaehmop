@@ -324,6 +324,9 @@ def common_fermi(run):
 
 
 def write_tb(path, kind, cell, n2, blocks):
+    """the layout of siesta2wtb.py --format text: the row index i runs fastest, as
+    hamiltonian_nort_input_read of wtb.x reads it (it skips the i j columns; the other
+    order hands it H(R)^T, which for SOC is H(k)^* instead of H(k))"""
     with open(path, "w") as f:
         f.write(f"{kind}\n0.000000\n0.000000\n")
         for v in cell:
@@ -331,8 +334,8 @@ def write_tb(path, kind, cell, n2, blocks):
         f.write(f"{n2}\n{len(blocks)}\n#rcell x   rcell y   rcell z   i   j   ReH   ImH   S\n")
         for R, H, S in blocks:
             r = R @ cell
-            for i in range(n2):
-                for j in range(n2):
+            for j in range(n2):
+                for i in range(n2):
                     f.write(f"{r[0]:.8f}   {r[1]:.8f}   {r[2]:.8f}   {i + 1}   {j + 1}   "
                             f"{H[i, j].real:.10f}   {H[i, j].imag:.10f}   {S[i, j].real:.10f}\n")
 
